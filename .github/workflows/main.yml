@@ -16,8 +16,9 @@ on:
         required: true
         default: "exynos850-a21snsxx_defconfig"
       clang_url:
-        description: "Pinned Clang toolchain tarball URL (.tar.gz or .tar.xz) containing bin/clang"
+        description: "Clang tarball URL (.tar.gz or .tar.xz) containing bin/clang"
         required: true
+        default: "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/android-10.0.0_r3/clang-r353983c.tar.gz"
       ksu_ref:
         description: "KernelSU-Next branch, tag or commit"
         required: true
@@ -29,11 +30,11 @@ on:
       dtb_glob:
         description: "DTB glob relative to arch/arm64/boot/ (empty to skip)"
         required: false
-        default: "dts/exynos/*a21s*.dtb"
+        default: "dts/samsung/a21s/*.dtb"
       clean_build:
         description: "Run make mrproper before building"
         type: boolean
-        default: true
+        default: false
       release_tag:
         description: "GitHub Release tag (empty = no release)"
         required: false
@@ -92,7 +93,7 @@ jobs:
       DEVICE: ${{ inputs.device_name }}
       DTB_GLOB: ${{ inputs.dtb_glob }}
       CLEAN: ${{ inputs.clean_build }}
-      CLANG_DIR: ${{ github.workspace }}/toolchain/clang
+      CLANG_DIR: ${{ github.workspace }}/kernel/toolchain/clang/host/linux-x86/clang-r353983c
     steps:
       - name: Free disk space
         run: |
@@ -111,7 +112,7 @@ jobs:
         run: |
           set -Eeuo pipefail
           git clone --depth=1 --branch "$KERNEL_BRANCH" "$KERNEL_REPO" kernel
-          test -f "kernel/arch/arm64/configs/$DEFCONFIG" \
+          test -f kernel/arch/arm64/configs/"$DEFCONFIG" \
             || { echo "::error::Defconfig $DEFCONFIG not found in arch/arm64/configs/"; exit 1; }
           test -f kernel/Makefile || { echo "::error::Makefile not at repo root"; exit 1; }
           echo "Kernel commit: $(git -C kernel rev-parse HEAD)"
@@ -120,8 +121,8 @@ jobs:
         id: tc-cache
         uses: actions/cache@v4
         with:
-          path: toolchain
-          key: clang-${{ hashFiles('**/*.md') }}-${{ inputs.clang_url }}
+          path: kernel/toolchain
+          key: clang-${{ inputs.clang_url }}
 
       - name: Fetch toolchain
         if: steps.tc-cache.outputs.cache-hit != 'true'
@@ -131,11 +132,17 @@ jobs:
           curl -fsSL --retry 3 --retry-all-errors -o clang.tar "$CLANG_URL"
           tar -xf clang.tar -C "$CLANG_DIR"
           rm -f clang.tar
+          if [ ! -x "$CLANG_DIR/bin/clang" ]; then
+            nested="$(find "$CLANG_DIR" -mindepth 2 -maxdepth 2 -type f -path '*/bin/clang' | head -1)"
+            test -n "$nested" || { echo "::error::bin/clang not found in archive"; exit 1; }
+            src_root="$(dirname "$(dirname "$nested")")"
+            cp -a "$src_root"/. "$CLANG_DIR"/
+          fi
 
       - name: Verify toolchain
         run: |
           set -Eeuo pipefail
-          test -x "$CLANG_DIR/bin/clang" || { echo "::error::bin/clang not found in toolchain"; exit 1; }
+          test -x "$CLANG_DIR/bin/clang" || { echo "::error::Clang missing at $CLANG_DIR/bin/clang"; exit 1; }
           echo "$CLANG_DIR/bin" >> "$GITHUB_PATH"
           "$CLANG_DIR/bin/clang" --version
 
