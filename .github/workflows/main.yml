@@ -45,7 +45,7 @@ permissions:
 
 env:
   ARCH: arm64
-  MAKE_FLAGS: ARCH=arm64 LLVM=1 LLVM_IAS=1
+  MAKE_FLAGS: ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- KCFLAGS=-Wno-error
   ANYKERNEL_REPO: https://github.com/osm0sis/AnyKernel3.git
   KSU_SETUP_URL: https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/refs/heads/dev/kernel/setup.sh
 
@@ -108,7 +108,8 @@ jobs:
           set -Eeuo pipefail
           sudo apt-get update
           sudo apt-get install -y bc bison flex libssl-dev libelf-dev \
-            build-essential python3 cpio kmod lz4 zip
+            build-essential python3 cpio kmod lz4 zip \
+            binutils-aarch64-linux-gnu gcc-aarch64-linux-gnu
 
       - name: Clone kernel source
         run: |
