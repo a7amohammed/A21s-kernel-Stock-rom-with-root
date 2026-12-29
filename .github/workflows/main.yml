@@ -93,6 +93,8 @@ jobs:
       DEVICE: ${{ inputs.device_name }}
       DTB_GLOB: ${{ inputs.dtb_glob }}
       CLEAN: ${{ inputs.clean_build }}
+      PLATFORM_VERSION: "12"
+      ANDROID_MAJOR_VERSION: "s"
       CLANG_DIR: ${{ github.workspace }}/kernel/toolchain/clang/host/linux-x86/clang-r353983c
     steps:
       - name: Free disk space
