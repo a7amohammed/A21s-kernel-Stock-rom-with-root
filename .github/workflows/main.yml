@@ -1,0 +1,294 @@
+name: Build A217F Kernel (KernelSU-Next)
+
+on:
+  workflow_dispatch:
+    inputs:
+      defconfig:
+        description: "Stock defconfig name under arch/arm64/configs/"
+        required: true
+        default: "a21s_defconfig"
+      kernel_repo:
+        description: "Kernel source git URL (Samsung stock or your fork)"
+        required: true
+      kernel_branch:
+        description: "Kernel source branch"
+        required: true
+        default: "main"
+      clang_url:
+        description: "Pinned Clang toolchain tarball URL (required, no default)"
+        required: true
+      ksu_ref:
+        description: "KernelSU-Next branch or tag"
+        required: true
+        default: "dev"
+      enable_susfs:
+        description: "Apply SUSFS patch"
+        type: boolean
+        default: false
+      susfs_patch_url:
+        description: "Raw URL to SUSFS non-GKI patch for 4.19 (required if enable_susfs)"
+        required: false
+        default: ""
+      clean_build:
+        description: "Run make clean/mrproper before build"
+        type: boolean
+        default: true
+      release_tag:
+        description: "Create a GitHub Release with this tag (leave empty to skip)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  ARCH: arm64
+  ANYKERNEL_REPO: https://github.com/osm0sis/AnyKernel3.git
+  KSU_SETUP_URL: https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next
+
+jobs:
+  preflight:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - name: Validate inputs
+        env:
+          CLANG_URL: ${{ inputs.clang_url }}
+          SUSFS_URL: ${{ inputs.susfs_patch_url }}
+          ENABLE_SUSFS: ${{ inputs.enable_susfs }}
+          KERNEL_REPO: ${{ inputs.kernel_repo }}
+          KERNEL_BRANCH: ${{ inputs.kernel_branch }}
+        run: |
+          set -Eeuo pipefail
+          if [ -z "$CLANG_URL" ]; then
+            echo "::error::clang_url is required"; exit 1
+          fi
+          if [ "$ENABLE_SUSFS" = "true" ] && [ -z "$SUSFS_URL" ]; then
+            echo "::error::enable_susfs is true but susfs_patch_url is empty"; exit 1
+          fi
+          echo "Inputs validated."
+
+      - name: Check external URLs
+        env:
+          CLANG_URL: ${{ inputs.clang_url }}
+          SUSFS_URL: ${{ inputs.susfs_patch_url }}
+          KERNEL_REPO: ${{ inputs.kernel_repo }}
+          KERNEL_BRANCH: ${{ inputs.kernel_branch }}
+          KSU_REF: ${{ inputs.ksu_ref }}
+        run: |
+          set -Eeuo pipefail
+          check_url() {
+            local url="$1"
+            if curl -fsSLI --retry 3 --retry-all-errors -o /dev/null "$url"; then
+              echo "OK   $url"
+            else
+              echo "::error::Unreachable: $url"; exit 1
+            fi
+          }
+          check_url "$CLANG_URL"
+          check_url "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/refs/heads/dev/kernel/setup.sh"
+          check_url "https://github.com/osm0sis/AnyKernel3.git"
+          if [ -n "$SUSFS_URL" ]; then check_url "$SUSFS_URL"; fi
+          git ls-remote --exit-code "$KERNEL_REPO" "refs/heads/$KERNEL_BRANCH" >/dev/null \
+            || { echo "::error::Branch $KERNEL_BRANCH not found in $KERNEL_REPO"; exit 1; }
+          git ls-remote --exit-code https://github.com/KernelSU-Next/KernelSU-Next.git \
+            "$KSU_REF" "refs/heads/$KSU_REF" "refs/tags/$KSU_REF" >/dev/null 2>&1 \
+            || echo "::warning::KSU_REF '$KSU_REF' not found as branch/tag; a commit hash is still allowed"
+
+  build:
+    needs: preflight
+    runs-on: ubuntu-22.04
+    timeout-minutes: 150
+    env:
+      DEFCONFIG: ${{ inputs.defconfig }}
+      CLANG_URL: ${{ inputs.clang_url }}
+      KSU_REF: ${{ inputs.ksu_ref }}
+      CLANG_DIR: ${{ github.workspace }}/toolchain/clang
+      MAKE_FLAGS: ARCH=arm64 LLVM=1 LLVM_IAS=1
+    steps:
+      - name: Free disk space
+        run: |
+          set -Eeuo pipefail
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android || true
+          df -h /
+
+      - name: Checkout kernel source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.kernel_repo }}
+          ref: ${{ inputs.kernel_branch }}
+          submodules: recursive
+          path: kernel
+
+      - name: Install build dependencies
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get update
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev \
+            build-essential python3 cpio kmod lz4 zip ccache
+
+      - name: Restore toolchain cache
+        id: tc-cache
+        uses: actions/cache@v4
+        with:
+          path: toolchain
+          key: clang-${{ hashFiles('.github/workflows/build-a21s-ksun.yml') }}-${{ env.CLANG_URL }}
+
+      - name: Fetch toolchain
+        if: steps.tc-cache.outputs.cache-hit != 'true'
+        run: |
+          set -Eeuo pipefail
+          mkdir -p "$CLANG_DIR"
+          curl -fsSL --retry 3 --retry-all-errors "$CLANG_URL" | tar -xz -C "$CLANG_DIR"
+
+      - name: Verify toolchain
+        run: |
+          set -Eeuo pipefail
+          echo "$CLANG_DIR/bin" >> "$GITHUB_PATH"
+          "$CLANG_DIR/bin/clang" --version
+
+      - name: Set up ccache
+        run: |
+          set -Eeuo pipefail
+          echo "CCACHE_DIR=$HOME/.ccache" >> "$GITHUB_ENV"
+          ccache --max-size=5G
+          ccache -z
+
+      - name: Add KernelSU-Next
+        working-directory: kernel
+        run: |
+          set -Eeuo pipefail
+          curl -fsSL --retry 3 --retry-all-errors \
+            "$KSU_SETUP_URL/refs/heads/dev/kernel/setup.sh" -o setup.sh
+          sh setup.sh "$KSU_REF"
+          test -L drivers/kernelsu || test -L common/drivers/kernelsu \
+            || { echo "::error::KernelSU-Next symlink not created"; exit 1; }
+          echo "KernelSU-Next ref: $KSU_REF" | tee ksu-info.txt
+
+      - name: Apply SUSFS patch
+        if: inputs.enable_susfs
+        working-directory: kernel
+        env:
+          SUSFS_URL: ${{ inputs.susfs_patch_url }}
+        run: |
+          set -Eeuo pipefail
+          curl -fsSL --retry 3 --retry-all-errors "$SUSFS_URL" -o susfs.patch
+          if ! patch -p1 --dry-run < susfs.patch; then
+            echo "::error::SUSFS patch does not apply cleanly"; exit 1
+          fi
+          patch -p1 < susfs.patch
+          if find . -name '*.rej' | grep -q .; then
+            echo "::error::Reject files produced"; find . -name '*.rej'; exit 1
+          fi
+
+      - name: Configure kernel
+        working-directory: kernel
+        run: |
+          set -Eeuo pipefail
+          if [ "${{ inputs.clean_build }}" = "true" ]; then make mrproper; fi
+          make O=out $MAKE_FLAGS "$DEFCONFIG"
+          scripts/config --file out/.config -e KSU -e ZRAM -e ZRAM_DEF_COMP_LZ4 -e CRYPTO_LZ4
+          make O=out $MAKE_FLAGS olddefconfig
+
+      - name: Assert required config symbols
+        working-directory: kernel
+        run: |
+          set -Eeuo pipefail
+          required="CONFIG_KSU=y CONFIG_ZRAM=y CONFIG_CRYPTO_LZ4=y"
+          for line in $required; do
+            grep -q "^${line}$" out/.config || { echo "::error::Missing $line in final config"; exit 1; }
+          done
+          echo "CONFIG_KPROBES: $(grep '^CONFIG_KPROBES=' out/.config || echo unset)"
+
+      - name: Build kernel
+        working-directory: kernel
+        run: |
+          set -Eeuo pipefail
+          make -j"$(nproc)" O=out $MAKE_FLAGS 2>&1 | tee ../build.log
+          ccache -s
+
+      - name: Check outputs
+        working-directory: kernel
+        run: |
+          set -Eeuo pipefail
+          test -f out/arch/arm64/boot/Image || test -f out/arch/arm64/boot/Image.gz \
+            || { echo "::error::No kernel image produced"; exit 1; }
+          cat out/include/config/kernel.release | tee ../kernel-release.txt
+
+      - name: Package AnyKernel3 zip
+        run: |
+          set -Eeuo pipefail
+          git clone --depth=1 "$ANYKERNEL_REPO" anykernel
+          cp kernel/out/arch/arm64/boot/Image* anykernel/
+          if ls kernel/out/arch/arm64/boot/dts/exynos/*a21s*.dtb >/dev/null 2>&1; then
+            cp kernel/out/arch/arm64/boot/dts/exynos/*a21s*.dtb anykernel/
+          else
+            echo "::warning::No a21s DTB found; check the DTB path for your tree"
+          fi
+          ZIP="A217F-KSUNext-$(date +%Y%m%d).zip"
+          (cd anykernel && zip -r9 "../$ZIP" . -x '.git*' -x 'README*')
+          echo "ZIP_NAME=$ZIP" >> "$GITHUB_ENV"
+
+      - name: Checksums and manifest
+        run: |
+          set -Eeuo pipefail
+          sha256sum "$ZIP_NAME" > SHA256SUMS.txt
+          cat > manifest.json <<EOF
+          {
+            "device": "SM-A217F",
+            "kernel_release": "$(cat kernel-release.txt)",
+            "ksu_ref": "$KSU_REF",
+            "susfs_applied": ${{ inputs.enable_susfs }},
+            "zip": "$ZIP_NAME",
+            "sha256": "$(cut -d' ' -f1 SHA256SUMS.txt)"
+          }
+          EOF
+          python3 -m json.tool manifest.json >/dev/null
+
+      - name: Job summary
+        run: |
+          {
+            echo "## A217F Kernel Build"
+            echo "| Item | Value |"
+            echo "|---|---|"
+            echo "| Kernel release | $(cat kernel-release.txt) |"
+            echo "| KernelSU-Next ref | $KSU_REF |"
+            echo "| SUSFS | ${{ inputs.enable_susfs }} |"
+            echo "| Zip | $ZIP_NAME |"
+            echo "| SHA-256 | $(cut -d' ' -f1 SHA256SUMS.txt) |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: a217f-ksunext-${{ github.run_number }}
+          path: |
+            ${{ env.ZIP_NAME }}
+            SHA256SUMS.txt
+            manifest.json
+            kernel-release.txt
+            build.log
+          retention-days: 14
+
+  release:
+    if: inputs.release_tag != ''
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          set -Eeuo pipefail
+          gh release create "$TAG" dist/*.zip dist/SHA256SUMS.txt \
+            --title "A217F KernelSU-Next $TAG" \
+            --notes "Built from ${{ inputs.kernel_branch }} with KernelSU-Next ${{ inputs.ksu_ref }}."
