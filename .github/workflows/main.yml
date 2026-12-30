@@ -32,9 +32,13 @@ on:
         required: true
         default: "A217F"
       dtb_glob:
-        description: "DTB glob relative to arch/arm64/boot/ (empty to skip)"
-        required: false
+        description: "DTB glob relative to arch/arm64/boot/ (required: the build fails if nothing matches)"
+        required: true
         default: "dts/samsung/a21s/*.dtb"
+      disable_kprobes:
+        description: "Turn off CONFIG_KPROBES (avoids TZASC panics on Exynos 850; needed for manual-hook builds)"
+        type: boolean
+        default: true
       strip_external_firmware:
         description: "Remove firmware files that are missing from the source (phone loads them from /vendor at runtime)"
         type: boolean
@@ -106,6 +110,7 @@ jobs:
       DTB_GLOB: ${{ inputs.dtb_glob }}
       CLEAN: ${{ inputs.clean_build }}
       STRIP_FW: ${{ inputs.strip_external_firmware }}
+      DISABLE_KPROBES: ${{ inputs.disable_kprobes }}
       PLATFORM_VERSION: "12"
       ANDROID_MAJOR_VERSION: "s"
       CLANG_DIR: ${{ github.workspace }}/kernel/toolchain/clang/host/linux-x86/clang-r353983c
@@ -197,7 +202,6 @@ jobs:
           else
             echo "::warning::Expected version guard not found in $H; check the KernelSU-Next ref"
           fi
-          grep -n 'strscpy_pad' "$H" | head -5 || true
 
       - name: Configure kernel
         working-directory: kernel
@@ -207,6 +211,10 @@ jobs:
           make O=out $MAKE_FLAGS "$DEFCONFIG"
           if [ "$STRIP_FW" = "true" ]; then
             scripts/config --file out/.config --set-str EXTRA_FIRMWARE ""
+          fi
+          if [ "$DISABLE_KPROBES" = "true" ]; then
+            scripts/config --file out/.config -d KPROBES
+            echo "KPROBES disabled"
           fi
           if [ "$ENABLE_KSU" = "true" ]; then
             scripts/config --file out/.config -e KSU
@@ -218,21 +226,23 @@ jobs:
         working-directory: kernel
         run: |
           set -Eeuo pipefail
-          for sym in CONFIG_ZRAM=y; do
-            grep -q "^${sym}$" out/.config || { echo "::error::Missing $sym in final config"; exit 1; }
-          done
+          grep -q '^CONFIG_ZRAM=y$' out/.config || { echo "::error::Missing CONFIG_ZRAM in final config"; exit 1; }
           if [ "$ENABLE_KSU" = "true" ]; then
             grep -q '^CONFIG_KSU=y$' out/.config || { echo "::error::CONFIG_KSU not enabled"; exit 1; }
           fi
+          if [ "$DISABLE_KPROBES" = "true" ]; then
+            grep -q '^CONFIG_KPROBES=y$' out/.config \
+              && { echo "::error::CONFIG_KPROBES is still enabled"; exit 1; } || true
+          fi
           grep -q '^CONFIG_CRYPTO_LZ4=y$' out/.config \
             || echo "::warning::CONFIG_CRYPTO_LZ4 is not enabled in the final config"
-          echo "CONFIG_KPROBES: $(grep '^CONFIG_KPROBES=' out/.config || echo unset)"
+          echo "CONFIG_KPROBES: $(grep '^CONFIG_KPROBES' out/.config || echo unset)"
 
       - name: Build kernel
         working-directory: kernel
         run: |
           set -Eeuo pipefail
-          make -j"$(nproc)" O=out $MAKE_FLAGS 2>&1 | tee ../build.log
+          make -j"$(nproc)" O=out $MAKE_FLAGS Image dtbs 2>&1 | tee ../build.log
 
       - name: Upload build log on failure
         if: failure()
@@ -248,6 +258,13 @@ jobs:
         run: |
           set -Eeuo pipefail
           test -f out/arch/arm64/boot/Image || { echo "::error::Kernel Image not produced"; exit 1; }
+          shopt -s nullglob
+          dtbs=( out/arch/arm64/boot/$DTB_GLOB )
+          if [ "${#dtbs[@]}" -eq 0 ]; then
+            echo "::error::No DTB matched arch/arm64/boot/$DTB_GLOB. Look under out/arch/arm64/boot/dts/ for the right path."
+            exit 1
+          fi
+          echo "DTBs built: ${#dtbs[@]}"
           cat out/include/config/kernel.release > ../kernel-release.txt
 
       - name: Package AnyKernel3 zip
@@ -279,15 +296,10 @@ jobs:
           echo "Wrote device-specific anykernel.sh:"
           grep -E '^(device\.name1|BLOCK)=' anykernel/anykernel.sh
           cp kernel/out/arch/arm64/boot/Image anykernel/
-          if [ -n "$DTB_GLOB" ]; then
-            shopt -s nullglob
-            dtbs=( kernel/out/arch/arm64/boot/$DTB_GLOB )
-            if [ "${#dtbs[@]}" -eq 0 ]; then
-              echo "::warning::No DTB matched $DTB_GLOB; the boot image keeps its original DTB"
-            else
-              cp "${dtbs[@]}" anykernel/
-            fi
-          fi
+          shopt -s nullglob
+          dtbs=( kernel/out/arch/arm64/boot/$DTB_GLOB )
+          cp "${dtbs[@]}" anykernel/
+          echo "Packaged DTBs:"; ls anykernel/*.dtb
           if [ "$ENABLE_KSU" = "true" ]; then PREFIX=KSUNext; else PREFIX=plain; fi
           ZIP="${PREFIX}-${DEVICE}-$(date +%Y%m%d).zip"
           (cd anykernel && zip -r9 "../$ZIP" . -x '.git*' -x 'README*')
@@ -310,6 +322,7 @@ jobs:
               "kernel_commit": kcommit,
               "defconfig": os.environ["DEFCONFIG"],
               "kernel_release": krel,
+              "kprobes_disabled": os.environ["DISABLE_KPROBES"],
               "kernelsu": os.environ["ENABLE_KSU"],
               "ksu_ref": os.environ["KSU_REF"],
               "zip": zip_name,
@@ -324,6 +337,7 @@ jobs:
             echo "| Kernel release | $KREL |"
             echo "| Kernel commit | $KCOMMIT |"
             echo "| Defconfig | $DEFCONFIG |"
+            echo "| KPROBES disabled | $DISABLE_KPROBES |"
             echo "| KernelSU-Next | $ENABLE_KSU ($KSU_REF) |"
             echo "| Zip | $ZIP_NAME |"
             echo "| SHA-256 | $SHA |"
