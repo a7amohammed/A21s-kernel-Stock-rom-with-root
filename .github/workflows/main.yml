@@ -22,7 +22,7 @@ on:
       ksu_ref:
         description: "KernelSU-Next branch, tag or commit"
         required: true
-        default: "dev"
+        default: "v3.4.0-legacy"
       device_name:
         description: "Device name used in the zip name"
         required: true
@@ -35,6 +35,10 @@ on:
         description: "Run make mrproper before building"
         type: boolean
         default: false
+      disable_sensorhub:
+        description: "Disable SENSORS_SSP so the missing sensor hub firmware is not needed (sensors will not work)"
+        type: boolean
+        default: true
       release_tag:
         description: "GitHub Release tag (empty = no release)"
         required: false
@@ -93,6 +97,7 @@ jobs:
       DEVICE: ${{ inputs.device_name }}
       DTB_GLOB: ${{ inputs.dtb_glob }}
       CLEAN: ${{ inputs.clean_build }}
+      DISABLE_SENSORHUB: ${{ inputs.disable_sensorhub }}
       PLATFORM_VERSION: "12"
       ANDROID_MAJOR_VERSION: "s"
       CLANG_DIR: ${{ github.workspace }}/kernel/toolchain/clang/host/linux-x86/clang-r353983c
@@ -165,6 +170,10 @@ jobs:
           if [ "$CLEAN" = "true" ]; then make mrproper; fi
           make O=out $MAKE_FLAGS "$DEFCONFIG"
           scripts/config --file out/.config -e KSU -e ZRAM -e ZRAM_DEF_COMP_LZ4 -e CRYPTO_LZ4
+          if [ "$DISABLE_SENSORHUB" = "true" ]; then
+            scripts/config --file out/.config -d SENSORS_SSP --set-str EXTRA_FIRMWARE ""
+            echo "SENSORS_SSP disabled; sensor hub firmware not required"
+          fi
           make O=out $MAKE_FLAGS olddefconfig
 
       - name: Assert required config symbols
