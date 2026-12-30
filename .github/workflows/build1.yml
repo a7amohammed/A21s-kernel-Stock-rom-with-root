@@ -193,6 +193,35 @@ jobs:
             echo "::warning::Expected version guard not found in $H"
           fi
 
+      - name: Backport path_umount if missing
+        if: inputs.enable_ksu
+        working-directory: kernel
+        run: |
+          set -Eeuo pipefail
+          F=fs/namespace.c
+          test -f "$F" || { echo "::error::$F not found"; exit 1; }
+          if grep -q '^int path_umount(' "$F"; then
+            echo "path_umount already present; skipping"
+            exit 0
+          fi
+          if ! grep -q 'do_umount(struct mount \*mnt, int flags)' "$F"; then
+            echo "::error::do_umount(struct mount *, int) not found in $F; path_umount backport needs manual work"
+            exit 1
+          fi
+          cat >> "$F" <<'C'
+
+          /* path_umount backport for KernelSU-Next (added by build workflow) */
+          int path_umount(struct path *path, int flags)
+          {
+              struct mount *mnt = real_mount(path->mnt);
+
+              if (path->dentry != path->mnt->mnt_root)
+                  return -EINVAL;
+              return do_umount(mnt, flags);
+          }
+          C
+          echo "Appended path_umount backport to $F"
+
       - name: Configure kernel
         working-directory: kernel
         run: |
