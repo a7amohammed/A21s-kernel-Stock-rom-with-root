@@ -1,4 +1,4 @@
-name: Build A217F Kernel (KernelSU-Next)
+name: Build A217F Kernel
 
 on:
   workflow_dispatch:
@@ -19,9 +19,13 @@ on:
         description: "Clang tarball URL (.tar.gz or .tar.xz) containing bin/clang"
         required: true
         default: "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/android-10.0.0_r3/clang-r353983c.tar.gz"
+      enable_ksu:
+        description: "Build with KernelSU-Next (off = plain kernel, recommended until the base build passes)"
+        type: boolean
+        default: false
       ksu_ref:
-        description: "KernelSU-Next branch, tag or commit"
-        required: true
+        description: "KernelSU-Next branch, tag or commit (used only if enable_ksu)"
+        required: false
         default: "v3.2.0-legacy"
       device_name:
         description: "Device name used in the zip name"
@@ -31,14 +35,14 @@ on:
         description: "DTB glob relative to arch/arm64/boot/ (empty to skip)"
         required: false
         default: "dts/samsung/a21s/*.dtb"
+      strip_external_firmware:
+        description: "Remove firmware files that are missing from the source (phone loads them from /vendor at runtime)"
+        type: boolean
+        default: true
       clean_build:
         description: "Run make mrproper before building"
         type: boolean
         default: false
-      disable_sensorhub:
-        description: "Disable SENSORS_SSP so the missing sensor hub firmware is not needed (sensors will not work)"
-        type: boolean
-        default: true
       release_tag:
         description: "GitHub Release tag (empty = no release)"
         required: false
@@ -62,6 +66,7 @@ jobs:
       KERNEL_REPO: ${{ inputs.kernel_repo }}
       KERNEL_BRANCH: ${{ inputs.kernel_branch }}
       KSU_REF: ${{ inputs.ksu_ref }}
+      ENABLE_KSU: ${{ inputs.enable_ksu }}
     steps:
       - name: Validate inputs and links
         run: |
@@ -75,13 +80,15 @@ jobs:
           }
           [ -n "$CLANG_URL" ] || { echo "::error::clang_url is required"; exit 1; }
           check_url "$CLANG_URL"
-          check_url "$KSU_SETUP_URL"
           check_url "$ANYKERNEL_REPO"
           git ls-remote --exit-code "$KERNEL_REPO" "refs/heads/$KERNEL_BRANCH" >/dev/null \
             || { echo "::error::Branch $KERNEL_BRANCH not found in $KERNEL_REPO"; exit 1; }
-          git ls-remote --exit-code https://github.com/KernelSU-Next/KernelSU-Next.git \
-            "refs/heads/$KSU_REF" "refs/tags/$KSU_REF" >/dev/null 2>&1 \
-            || echo "::warning::KSU_REF '$KSU_REF' is not a branch or tag; assuming a commit hash"
+          if [ "$ENABLE_KSU" = "true" ]; then
+            check_url "$KSU_SETUP_URL"
+            git ls-remote --exit-code https://github.com/KernelSU-Next/KernelSU-Next.git \
+              "refs/heads/$KSU_REF" "refs/tags/$KSU_REF" >/dev/null 2>&1 \
+              || echo "::warning::KSU_REF '$KSU_REF' is not a branch or tag; assuming a commit hash"
+          fi
           echo "All required links validated."
 
   build:
@@ -94,10 +101,11 @@ jobs:
       KERNEL_BRANCH: ${{ inputs.kernel_branch }}
       DEFCONFIG: ${{ inputs.defconfig }}
       KSU_REF: ${{ inputs.ksu_ref }}
+      ENABLE_KSU: ${{ inputs.enable_ksu }}
       DEVICE: ${{ inputs.device_name }}
       DTB_GLOB: ${{ inputs.dtb_glob }}
       CLEAN: ${{ inputs.clean_build }}
-      DISABLE_SENSORHUB: ${{ inputs.disable_sensorhub }}
+      STRIP_FW: ${{ inputs.strip_external_firmware }}
       PLATFORM_VERSION: "12"
       ANDROID_MAJOR_VERSION: "s"
       CLANG_DIR: ${{ github.workspace }}/kernel/toolchain/clang/host/linux-x86/clang-r353983c
@@ -154,7 +162,20 @@ jobs:
           echo "$CLANG_DIR/bin" >> "$GITHUB_PATH"
           "$CLANG_DIR/bin/clang" --version
 
+      - name: Strip external firmware rules
+        working-directory: kernel
+        run: |
+          set -Eeuo pipefail
+          if [ "$STRIP_FW" = "true" ]; then
+            before=$(grep -c '^fw-external-' firmware/Makefile || true)
+            sed -i '/^fw-external-/d' firmware/Makefile
+            echo "Removed $before external firmware rules from firmware/Makefile"
+          else
+            echo "Keeping external firmware rules"
+          fi
+
       - name: Add KernelSU-Next
+        if: inputs.enable_ksu
         working-directory: kernel
         run: |
           set -Eeuo pipefail
@@ -169,24 +190,25 @@ jobs:
           set -Eeuo pipefail
           if [ "$CLEAN" = "true" ]; then make mrproper; fi
           make O=out $MAKE_FLAGS "$DEFCONFIG"
-          scripts/config --file out/.config -e KSU -e ZRAM -e ZRAM_DEF_COMP_LZ4 -e CRYPTO_LZ4
-          if [ "$DISABLE_SENSORHUB" = "true" ]; then
-            ssp_syms=$(grep -oE '^CONFIG_SENSORS_SSP[A-Z0-9_]*=' out/.config | sed -e 's/^CONFIG_//' -e 's/=$//' || true)
-            for sym in $ssp_syms; do
-              scripts/config --file out/.config -d "$sym"
-              echo "Disabled $sym"
-            done
+          if [ "$STRIP_FW" = "true" ]; then
             scripts/config --file out/.config --set-str EXTRA_FIRMWARE ""
           fi
+          if [ "$ENABLE_KSU" = "true" ]; then
+            scripts/config --file out/.config -e KSU
+          fi
+          scripts/config --file out/.config -e ZRAM -e ZRAM_DEF_COMP_LZ4 -e CRYPTO_LZ4
           make O=out $MAKE_FLAGS olddefconfig
 
       - name: Assert required config symbols
         working-directory: kernel
         run: |
           set -Eeuo pipefail
-          for sym in CONFIG_KSU=y CONFIG_ZRAM=y; do
+          for sym in CONFIG_ZRAM=y; do
             grep -q "^${sym}$" out/.config || { echo "::error::Missing $sym in final config"; exit 1; }
           done
+          if [ "$ENABLE_KSU" = "true" ]; then
+            grep -q '^CONFIG_KSU=y$' out/.config || { echo "::error::CONFIG_KSU not enabled"; exit 1; }
+          fi
           grep -q '^CONFIG_CRYPTO_LZ4=y$' out/.config \
             || echo "::warning::CONFIG_CRYPTO_LZ4 is not enabled in the final config"
           echo "CONFIG_KPROBES: $(grep '^CONFIG_KPROBES=' out/.config || echo unset)"
@@ -196,6 +218,15 @@ jobs:
         run: |
           set -Eeuo pipefail
           make -j"$(nproc)" O=out $MAKE_FLAGS 2>&1 | tee ../build.log
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-failed
+          path: build.log
+          if-no-files-found: warn
+          retention-days: 14
 
       - name: Check outputs
         working-directory: kernel
@@ -238,6 +269,7 @@ jobs:
               "kernel_commit": kcommit,
               "defconfig": os.environ["DEFCONFIG"],
               "kernel_release": krel,
+              "kernelsu": os.environ["ENABLE_KSU"],
               "ksu_ref": os.environ["KSU_REF"],
               "zip": zip_name,
               "sha256": sha,
@@ -251,19 +283,10 @@ jobs:
             echo "| Kernel release | $KREL |"
             echo "| Kernel commit | $KCOMMIT |"
             echo "| Defconfig | $DEFCONFIG |"
-            echo "| KernelSU-Next ref | $KSU_REF |"
+            echo "| KernelSU-Next | $ENABLE_KSU ($KSU_REF) |"
             echo "| Zip | $ZIP_NAME |"
             echo "| SHA-256 | $SHA |"
           } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload build log on failure
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-log-failed
-          path: build.log
-          if-no-files-found: warn
-          retention-days: 14
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
@@ -299,5 +322,5 @@ jobs:
         run: |
           set -Eeuo pipefail
           gh release create "$TAG" dist/*.zip dist/SHA256SUMS.txt dist/manifest.json \
-            --title "$DEVICE KernelSU-Next $TAG" \
-            --notes "KernelSU-Next ref: $KSU_REF"
+            --title "$DEVICE Kernel $TAG" \
+            --notes "Built from ${{ inputs.kernel_branch }}. KernelSU-Next: ${{ inputs.enable_ksu }} (${{ inputs.ksu_ref }})."
