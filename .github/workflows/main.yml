@@ -22,7 +22,7 @@ on:
       ksu_ref:
         description: "KernelSU-Next branch, tag or commit"
         required: true
-        default: "v3.4.0-legacy"
+        default: "v3.2.0-legacy"
       device_name:
         description: "Device name used in the zip name"
         required: true
@@ -171,8 +171,12 @@ jobs:
           make O=out $MAKE_FLAGS "$DEFCONFIG"
           scripts/config --file out/.config -e KSU -e ZRAM -e ZRAM_DEF_COMP_LZ4 -e CRYPTO_LZ4
           if [ "$DISABLE_SENSORHUB" = "true" ]; then
-            scripts/config --file out/.config -d SENSORS_SSP --set-str EXTRA_FIRMWARE ""
-            echo "SENSORS_SSP disabled; sensor hub firmware not required"
+            ssp_syms=$(grep -oE '^CONFIG_SENSORS_SSP[A-Z0-9_]*=' out/.config | sed -e 's/^CONFIG_//' -e 's/=$//' || true)
+            for sym in $ssp_syms; do
+              scripts/config --file out/.config -d "$sym"
+              echo "Disabled $sym"
+            done
+            scripts/config --file out/.config --set-str EXTRA_FIRMWARE ""
           fi
           make O=out $MAKE_FLAGS olddefconfig
 
