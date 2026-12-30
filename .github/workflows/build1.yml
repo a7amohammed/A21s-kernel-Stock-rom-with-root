@@ -1,4 +1,4 @@
-name: Build A217F boot.img
+name: Build A217F Kernel Image
 
 on:
   workflow_dispatch:
@@ -19,9 +19,6 @@ on:
         description: "Clang tarball URL (.tar.gz or .tar.xz) containing bin/clang"
         required: true
         default: "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/android-10.0.0_r3/clang-r353983c.tar.gz"
-      stock_boot_url:
-        description: "Direct URL to your stock boot.img (or boot.img.lz4). Use a private link, do NOT publish it in a public repo"
-        required: true
       enable_ksu:
         description: "Build with KernelSU-Next (off = plain kernel, recommended until the base build passes)"
         type: boolean
@@ -31,7 +28,7 @@ on:
         required: false
         default: "v3.2.0-legacy"
       device_name:
-        description: "Device name used in the output file name"
+        description: "Device name used in the output file names"
         required: true
         default: "A217F"
       disable_kprobes:
@@ -57,7 +54,6 @@ permissions:
 env:
   ARCH: arm64
   MAKE_FLAGS: ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- KCFLAGS=-Wno-error
-  ANYKERNEL_REPO: https://github.com/osm0sis/AnyKernel3.git
   KSU_SETUP_URL: https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/refs/heads/dev/kernel/setup.sh
 
 jobs:
@@ -68,7 +64,6 @@ jobs:
       CLANG_URL: ${{ inputs.clang_url }}
       KERNEL_REPO: ${{ inputs.kernel_repo }}
       KERNEL_BRANCH: ${{ inputs.kernel_branch }}
-      STOCK_BOOT_URL: ${{ inputs.stock_boot_url }}
       KSU_REF: ${{ inputs.ksu_ref }}
       ENABLE_KSU: ${{ inputs.enable_ksu }}
     steps:
@@ -82,10 +77,8 @@ jobs:
               echo "::error::Unreachable: $1"; exit 1
             fi
           }
-          [ -n "$STOCK_BOOT_URL" ] || { echo "::error::stock_boot_url is required"; exit 1; }
-          check_url "$STOCK_BOOT_URL"
+          [ -n "$CLANG_URL" ] || { echo "::error::clang_url is required"; exit 1; }
           check_url "$CLANG_URL"
-          check_url "$ANYKERNEL_REPO"
           git ls-remote --exit-code "$KERNEL_REPO" "refs/heads/$KERNEL_BRANCH" >/dev/null \
             || { echo "::error::Branch $KERNEL_BRANCH not found in $KERNEL_REPO"; exit 1; }
           if [ "$ENABLE_KSU" = "true" ]; then
@@ -99,7 +92,6 @@ jobs:
     timeout-minutes: 150
     env:
       CLANG_URL: ${{ inputs.clang_url }}
-      STOCK_BOOT_URL: ${{ inputs.stock_boot_url }}
       KERNEL_REPO: ${{ inputs.kernel_repo }}
       KERNEL_BRANCH: ${{ inputs.kernel_branch }}
       DEFCONFIG: ${{ inputs.defconfig }}
@@ -135,14 +127,6 @@ jobs:
             || { echo "::error::Defconfig $DEFCONFIG not found in arch/arm64/configs/"; exit 1; }
           test -f kernel/Makefile || { echo "::error::Makefile not at repo root"; exit 1; }
           echo "Kernel commit: $(git -C kernel rev-parse HEAD)"
-
-      - name: Clone AnyKernel3 (for magiskboot)
-        run: |
-          set -Eeuo pipefail
-          git clone --depth=1 "$ANYKERNEL_REPO" anykernel
-          test -f anykernel/tools/magiskboot || { echo "::error::magiskboot not found in AnyKernel3"; exit 1; }
-          chmod +x anykernel/tools/magiskboot
-          anykernel/tools/magiskboot --version || true
 
       - name: Restore toolchain cache
         id: tc-cache
@@ -258,49 +242,27 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
-      - name: Fetch stock boot image
+      - name: Package outputs
         run: |
           set -Eeuo pipefail
-          curl -fsSL --retry 3 --retry-all-errors -o stock_download "$STOCK_BOOT_URL"
-          if head -c 4 stock_download | grep -q $'\x02\x21\x4c\x18'; then
-            mv stock_download stock_boot.img.lz4
-            lz4 -d -f stock_boot.img.lz4 stock_boot.img
-          else
-            mv stock_download stock_boot.img
-          fi
-          file stock_boot.img
-          ls -l stock_boot.img
-
-      - name: Repack boot.img with the new kernel
-        run: |
-          set -Eeuo pipefail
-          MB="$PWD/anykernel/tools/magiskboot"
-          mkdir -p bootwork && cd bootwork
-          cp ../stock_boot.img .
-          "$MB" unpack stock_boot.img
-          test -f kernel || { echo "::error::magiskboot did not extract a kernel from the stock image"; exit 1; }
-          echo "Stock kernel replaced with build output"
-          cp "$GITHUB_WORKSPACE/kernel/out/arch/arm64/boot/Image" kernel
-          "$MB" repack stock_boot.img new-boot.img
-          test -f new-boot.img || { echo "::error::repack failed"; exit 1; }
-          echo "Repacked. Header:"
-          "$MB" unpack -h new-boot.img 2>&1 | head -30 || true
-          cd "$GITHUB_WORKSPACE"
           if [ "$ENABLE_KSU" = "true" ]; then PREFIX=KSUNext; else PREFIX=plain; fi
-          OUT="${PREFIX}-${DEVICE}-boot-$(date +%Y%m%d).img"
-          cp bootwork/new-boot.img "$OUT"
-          sha256sum "$OUT" > SHA256SUMS.txt
-          echo "BOOT_NAME=$OUT" >> "$GITHUB_ENV"
+          NAME="${PREFIX}-${DEVICE}-Image-$(date +%Y%m%d)"
+          mkdir -p dist
+          cp kernel/out/arch/arm64/boot/Image "dist/${NAME}"
+          cp kernel/out/.config "dist/${NAME}.config"
+          cp kernel-release.txt build.log dist/
+          (cd dist && sha256sum "${NAME}" > SHA256SUMS.txt)
+          echo "IMAGE_NAME=${NAME}" >> "$GITHUB_ENV"
 
-      - name: Checksums, manifest and summary
+      - name: Manifest and summary
         run: |
           set -Eeuo pipefail
-          SHA="$(cut -d' ' -f1 SHA256SUMS.txt)"
+          SHA="$(cut -d' ' -f1 dist/SHA256SUMS.txt)"
           KREL="$(cat kernel-release.txt)"
           KCOMMIT="$(git -C kernel rev-parse HEAD)"
-          python3 - "$BOOT_NAME" "$SHA" "$KREL" "$KCOMMIT" <<'PY' > manifest.json
+          python3 - "$IMAGE_NAME" "$SHA" "$KREL" "$KCOMMIT" <<'PY' > dist/manifest.json
           import json, os, sys
-          boot, sha, krel, kcommit = sys.argv[1:5]
+          name, sha, krel, kcommit = sys.argv[1:5]
           print(json.dumps({
               "device": os.environ["DEVICE"],
               "kernel_repo": os.environ["KERNEL_REPO"],
@@ -308,38 +270,32 @@ jobs:
               "kernel_commit": kcommit,
               "defconfig": os.environ["DEFCONFIG"],
               "kernel_release": krel,
-              "dtb": "stock (kept from original boot.img)",
               "kprobes_disabled": os.environ["DISABLE_KPROBES"],
               "kernelsu": os.environ["ENABLE_KSU"],
               "ksu_ref": os.environ["KSU_REF"],
-              "boot_image": boot,
+              "image": name,
               "sha256": sha,
           }, indent=2))
           PY
           {
-            echo "## Build summary"
+            echo "## Kernel Image build"
             echo "| Item | Value |"
             echo "|---|---|"
             echo "| Device | $DEVICE |"
             echo "| Kernel release | $KREL |"
             echo "| Kernel commit | $KCOMMIT |"
-            echo "| DTB | stock (from original boot.img) |"
+            echo "| Defconfig | $DEFCONFIG |"
             echo "| KPROBES disabled | $DISABLE_KPROBES |"
             echo "| KernelSU-Next | $ENABLE_KSU ($KSU_REF) |"
-            echo "| Boot image | $BOOT_NAME |"
+            echo "| Image | $IMAGE_NAME |"
             echo "| SHA-256 | $SHA |"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: boot-image
-          path: |
-            ${{ env.BOOT_NAME }}
-            SHA256SUMS.txt
-            manifest.json
-            kernel-release.txt
-            build.log
+          name: kernel-image
+          path: dist/*
           retention-days: 14
 
   release:
@@ -356,12 +312,12 @@ jobs:
       - name: Download artifacts
         uses: actions/download-artifact@v4
         with:
-          name: boot-image
+          name: kernel-image
           path: dist
 
       - name: Publish release
         run: |
           set -Eeuo pipefail
-          gh release create "$TAG" dist/*.img dist/SHA256SUMS.txt dist/manifest.json \
-            --title "$DEVICE boot image $TAG" \
+          gh release create "$TAG" dist/*Image-* dist/SHA256SUMS.txt dist/manifest.json \
+            --title "$DEVICE Kernel Image $TAG" \
             --notes "Built from ${{ inputs.kernel_branch }}. KernelSU-Next: ${{ inputs.enable_ksu }}."
