@@ -184,6 +184,21 @@ jobs:
           test -L drivers/kernelsu || test -L common/drivers/kernelsu \
             || { echo "::error::KernelSU-Next symlink not created"; exit 1; }
 
+      - name: Patch KernelSU-Next compat for 4.19
+        if: inputs.enable_ksu
+        working-directory: kernel
+        run: |
+          set -Eeuo pipefail
+          H=drivers/kernelsu/compat/kernel_compat.h
+          test -f "$H" || { echo "::error::$H not found"; exit 1; }
+          if grep -q 'KERNEL_VERSION(4, 14, 222)' "$H"; then
+            sed -i 's/KERNEL_VERSION(4, 14, 222)/KERNEL_VERSION(5, 0, 0)/' "$H"
+            echo "Patched $H: strscpy_pad fallback enabled for 4.19"
+          else
+            echo "::warning::Expected version guard not found in $H; check the KernelSU-Next ref"
+          fi
+          grep -n 'strscpy_pad' "$H" | head -5 || true
+
       - name: Configure kernel
         working-directory: kernel
         run: |
@@ -239,16 +254,42 @@ jobs:
         run: |
           set -Eeuo pipefail
           git clone --depth=1 "$ANYKERNEL_REPO" anykernel
+          cat > anykernel/anykernel.sh <<'AK3'
+          properties() { '
+          kernel.string=A217F stock kernel
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=a21s
+          device.name2=SM-A217F
+          '; }
+
+          BLOCK=boot;
+          IS_SLOT_DEVICE=0;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+
+          . tools/ak3-core.sh;
+
+          split_boot;
+          flash_boot;
+          AK3
+          echo "Wrote device-specific anykernel.sh:"
+          grep -E '^(device\.name1|BLOCK)=' anykernel/anykernel.sh
           cp kernel/out/arch/arm64/boot/Image anykernel/
           if [ -n "$DTB_GLOB" ]; then
             shopt -s nullglob
             dtbs=( kernel/out/arch/arm64/boot/$DTB_GLOB )
             if [ "${#dtbs[@]}" -eq 0 ]; then
-              echo "::error::No DTB matched $DTB_GLOB"; exit 1
+              echo "::warning::No DTB matched $DTB_GLOB; the boot image keeps its original DTB"
+            else
+              cp "${dtbs[@]}" anykernel/
             fi
-            cp "${dtbs[@]}" anykernel/
           fi
-          ZIP="KSUNext-${DEVICE}-$(date +%Y%m%d).zip"
+          if [ "$ENABLE_KSU" = "true" ]; then PREFIX=KSUNext; else PREFIX=plain; fi
+          ZIP="${PREFIX}-${DEVICE}-$(date +%Y%m%d).zip"
           (cd anykernel && zip -r9 "../$ZIP" . -x '.git*' -x 'README*')
           echo "ZIP_NAME=$ZIP" >> "$GITHUB_ENV"
 
