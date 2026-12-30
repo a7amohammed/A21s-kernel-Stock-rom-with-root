@@ -53,7 +53,7 @@ permissions:
 
 env:
   ARCH: arm64
-  MAKE_FLAGS: ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- KCFLAGS=-Wno-error
+  MAKE_FLAGS: ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- KCFLAGS=-Wno-error LOCALVERSION=-Mohammed-a21s-legend
   KSU_SETUP_URL: https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/refs/heads/dev/kernel/setup.sh
 
 jobs:
@@ -210,6 +210,7 @@ jobs:
             scripts/config --file out/.config -e KSU
           fi
           scripts/config --file out/.config -e ZRAM -e ZRAM_DEF_COMP_LZ4 -e CRYPTO_LZ4
+          scripts/config --file out/.config -d LOCALVERSION_AUTO
           make O=out $MAKE_FLAGS olddefconfig
 
       - name: Assert required config symbols
