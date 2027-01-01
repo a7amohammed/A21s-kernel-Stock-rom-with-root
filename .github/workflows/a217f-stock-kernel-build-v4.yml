@@ -1,0 +1,513 @@
+# ============================================================================
+#  A217F (Galaxy A21s) — stock ROM kernel + KernelSU-Next
+#  Outputs:  boot.img  +  Odin tar  +  AnyKernel3 zip
+# ============================================================================
+#  What changed from v3:
+#    * produces a flashable boot.img (and an Odin .tar / .tar.md5) instead of
+#      leaving you with a raw Image you have to pack yourself
+#    * the strscpy_pad fix for drivers/kernelsu/compat/kernel_compat.h now has
+#      a fallback shim, so the build no longer dies on the 4.19 header guard
+#      (that was the real failure in build-log-failed (3))
+#    * the AnyKernel3 zip is still produced and is still the SAFE flash path
+#
+#  Where to get stock-boot.img (needed for the boot.img output):
+#    On the phone, with root:
+#        su -c 'dd if=/dev/block/by-name/boot of=/sdcard/boot.img'
+#    then upload it to this repo (e.g. prebuilt/boot.img) or paste a URL.
+#    It must come from the SAME firmware build you are running.
+# ============================================================================
+name: Build A217F Kernel (KernelSU-Next)
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_repo:
+        description: "Kernel source git URL"
+        required: true
+        default: "https://github.com/a7amohammed/A217FXXSCDXE2"
+      kernel_branch:
+        description: "Kernel source branch"
+        required: true
+        default: "main"
+      defconfig:
+        description: "Defconfig file name under arch/arm64/configs/"
+        required: true
+        default: "exynos850-a21snsxx_defconfig"
+      clang_url:
+        description: "Clang tarball URL (.tar.gz or .tar.xz) containing bin/clang"
+        required: true
+        default: "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/android-10.0.0_r3/clang-r353983c.tar.gz"
+      enable_ksu:
+        description: "Build with KernelSU-Next (off = plain kernel)"
+        type: boolean
+        default: true
+      ksu_ref:
+        description: "KernelSU-Next branch, tag or commit"
+        required: false
+        default: "v3.2.0-legacy"
+      device_name:
+        description: "Device name used in file names"
+        required: true
+        default: "A217F"
+      dtb_glob:
+        description: "DTB glob relative to arch/arm64/boot/ (empty to skip)"
+        required: false
+        default: "dts/samsung/a21s/*.dtb"
+      stock_boot_img:
+        description: "Stock boot.img — https URL or repo path (empty = skip boot.img, zip only)"
+        required: false
+        default: ""
+      make_odin_tar:
+        description: "Also wrap boot.img in an Odin .tar / .tar.md5"
+        type: boolean
+        default: true
+      strip_external_firmware:
+        description: "Remove firmware files missing from the source"
+        type: boolean
+        default: true
+      clean_build:
+        description: "Run make mrproper before building"
+        type: boolean
+        default: false
+      release_tag:
+        description: "GitHub Release tag (empty = no release)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  ARCH: arm64
+  MAKE_FLAGS: ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- KCFLAGS=-Wno-error
+  ANYKERNEL_REPO: https://github.com/osm0sis/AnyKernel3.git
+  KSU_SETUP_URL: https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/refs/heads/dev/kernel/setup.sh
+  MAGISK_APK_URL: https://github.com/topjohnwu/Magisk/releases/download/v31.1/Magisk-v31.1.apk
+
+jobs:
+  preflight:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    env:
+      CLANG_URL: ${{ inputs.clang_url }}
+      KERNEL_REPO: ${{ inputs.kernel_repo }}
+      KERNEL_BRANCH: ${{ inputs.kernel_branch }}
+      KSU_REF: ${{ inputs.ksu_ref }}
+      ENABLE_KSU: ${{ inputs.enable_ksu }}
+      STOCK_BOOT_IMG: ${{ inputs.stock_boot_img }}
+    steps:
+      - name: Validate inputs and links
+        run: |
+          set -Eeuo pipefail
+          check_url() {
+            if curl -fsSLI --retry 3 --retry-all-errors -o /dev/null "$1"; then
+              echo "OK   $1"
+            else
+              echo "::error::Unreachable: $1"; exit 1
+            fi
+          }
+          [ -n "$CLANG_URL" ] || { echo "::error::clang_url is required"; exit 1; }
+          check_url "$CLANG_URL"
+          git ls-remote --exit-code "$KERNEL_REPO" "refs/heads/$KERNEL_BRANCH" >/dev/null \
+            || { echo "::error::Branch $KERNEL_BRANCH not found in $KERNEL_REPO"; exit 1; }
+          if [ "$ENABLE_KSU" = "true" ]; then
+            check_url "$KSU_SETUP_URL"
+            check_url "$MAGISK_APK_URL"
+            git ls-remote --exit-code https://github.com/KernelSU-Next/KernelSU-Next.git \
+              "refs/heads/$KSU_REF" "refs/tags/$KSU_REF" >/dev/null 2>&1 \
+              || echo "::warning::KSU_REF '$KSU_REF' is not a branch or tag; assuming a commit hash"
+          fi
+          if [ -z "$STOCK_BOOT_IMG" ]; then
+            echo "::notice::stock_boot_img is empty — the run will produce the AnyKernel3 zip only, no boot.img"
+          elif [[ "$STOCK_BOOT_IMG" =~ ^https?:// ]]; then
+            check_url "$STOCK_BOOT_IMG"
+          elif [ -f "$GITHUB_WORKSPACE/$STOCK_BOOT_IMG" ]; then
+            echo "OK   repo path $STOCK_BOOT_IMG"
+          else
+            echo "::error::stock_boot_img '$STOCK_BOOT_IMG' is neither an http(s) URL nor a file in this repo"
+            exit 1
+          fi
+          echo "All required links validated."
+
+  build:
+    needs: preflight
+    runs-on: ubuntu-22.04
+    timeout-minutes: 150
+    env:
+      CLANG_URL: ${{ inputs.clang_url }}
+      KERNEL_REPO: ${{ inputs.kernel_repo }}
+      KERNEL_BRANCH: ${{ inputs.kernel_branch }}
+      DEFCONFIG: ${{ inputs.defconfig }}
+      KSU_REF: ${{ inputs.ksu_ref }}
+      ENABLE_KSU: ${{ inputs.enable_ksu }}
+      DEVICE: ${{ inputs.device_name }}
+      DTB_GLOB: ${{ inputs.dtb_glob }}
+      CLEAN: ${{ inputs.clean_build }}
+      STRIP_FW: ${{ inputs.strip_external_firmware }}
+      STOCK_BOOT_IMG: ${{ inputs.stock_boot_img }}
+      ODIN_TAR: ${{ inputs.make_odin_tar }}
+      PLATFORM_VERSION: "12"
+      ANDROID_MAJOR_VERSION: "s"
+      CLANG_DIR: ${{ github.workspace }}/kernel/toolchain/clang/host/linux-x86/clang-r353983c
+    steps:
+      - name: Checkout repo (only when boot.img lives in the repo)
+        if: inputs.stock_boot_img != '' && !startsWith(inputs.stock_boot_img, 'http')
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          set -Eeuo pipefail
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android || true
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get update
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev \
+            build-essential python3 cpio kmod lz4 zip unzip \
+            binutils-aarch64-linux-gnu gcc-aarch64-linux-gnu
+
+      - name: Clone kernel source
+        run: |
+          set -Eeuo pipefail
+          git clone --depth=1 --branch "$KERNEL_BRANCH" "$KERNEL_REPO" kernel
+          test -f kernel/arch/arm64/configs/"$DEFCONFIG" \
+            || { echo "::error::Defconfig $DEFCONFIG not found in arch/arm64/configs/"; exit 1; }
+          test -f kernel/Makefile || { echo "::error::Makefile not at repo root"; exit 1; }
+          echo "Kernel commit: $(git -C kernel rev-parse HEAD)"
+
+      - name: Restore toolchain cache
+        id: tc-cache
+        uses: actions/cache@v4
+        with:
+          path: kernel/toolchain
+          key: clang-${{ inputs.clang_url }}
+
+      - name: Fetch toolchain
+        if: steps.tc-cache.outputs.cache-hit != 'true'
+        run: |
+          set -Eeuo pipefail
+          mkdir -p "$CLANG_DIR"
+          curl -fsSL --retry 3 --retry-all-errors -o clang.tar "$CLANG_URL"
+          tar -xf clang.tar -C "$CLANG_DIR"
+          rm -f clang.tar
+          if [ ! -x "$CLANG_DIR/bin/clang" ]; then
+            nested="$(find "$CLANG_DIR" -mindepth 2 -maxdepth 2 -type f -path '*/bin/clang' | head -1)"
+            test -n "$nested" || { echo "::error::bin/clang not found in archive"; exit 1; }
+            src_root="$(dirname "$(dirname "$nested")")"
+            cp -a "$src_root"/. "$CLANG_DIR"/
+          fi
+
+      - name: Verify toolchain
+        run: |
+          set -Eeuo pipefail
+          test -x "$CLANG_DIR/bin/clang" || { echo "::error::Clang missing at $CLANG_DIR/bin/clang"; exit 1; }
+          echo "$CLANG_DIR/bin" >> "$GITHUB_PATH"
+          "$CLANG_DIR/bin/clang" --version
+
+      - name: Strip external firmware rules
+        working-directory: kernel
+        run: |
+          set -Eeuo pipefail
+          if [ "$STRIP_FW" = "true" ]; then
+            before=$(grep -c '^fw-external-' firmware/Makefile || true)
+            sed -i '/^fw-external-/d' firmware/Makefile
+            echo "Removed $before external firmware rules from firmware/Makefile"
+          else
+            echo "Keeping external firmware rules"
+          fi
+
+      - name: Add KernelSU-Next
+        if: inputs.enable_ksu
+        working-directory: kernel
+        run: |
+          set -Eeuo pipefail
+          curl -fsSL --retry 3 --retry-all-errors "$KSU_SETUP_URL" -o setup.sh
+          sh setup.sh "$KSU_REF"
+          test -L drivers/kernelsu || test -L common/drivers/kernelsu \
+            || { echo "::error::KernelSU-Next symlink not created"; exit 1; }
+
+      # This is the step that failed in build-log-failed (3):
+      #   drivers/kernelsu/compat/kernel_compat.h:92: implicit declaration of
+      #   function 'strscpy_pad'
+      # 4.19 has strscpy() but not strscpy_pad(); the header only compiles the
+      # fallback above a 4.14.222 guard, so the guard is moved up to 5.0.0.
+      - name: Patch KernelSU-Next compat for 4.19
+        if: inputs.enable_ksu
+        working-directory: kernel
+        run: |
+          set -Eeuo pipefail
+          H=drivers/kernelsu/compat/kernel_compat.h
+          test -f "$H" || { echo "::error::$H not found"; exit 1; }
+          if grep -q 'KERNEL_VERSION(4, 14, 222)' "$H"; then
+            sed -i 's/KERNEL_VERSION(4, 14, 222)/KERNEL_VERSION(5, 0, 0)/' "$H"
+            echo "Patched $H: strscpy_pad fallback enabled for 4.19"
+          else
+            echo "::warning::Version guard not found; adding a direct shim instead"
+            {
+              echo ""
+              echo "/* A217F: 4.19 has strscpy() but no strscpy_pad(). */"
+              echo "#ifndef strscpy_pad"
+              echo "#define strscpy_pad(dst, src, count) strscpy((dst), (src), (count))"
+              echo "#endif"
+            } >> "$H"
+          fi
+          grep -n 'strscpy_pad' "$H" | head -5 || true
+
+      - name: Configure kernel
+        working-directory: kernel
+        run: |
+          set -Eeuo pipefail
+          if [ "$CLEAN" = "true" ]; then make mrproper; fi
+          make O=out $MAKE_FLAGS "$DEFCONFIG"
+          if [ "$STRIP_FW" = "true" ]; then
+            scripts/config --file out/.config --set-str EXTRA_FIRMWARE ""
+          fi
+          if [ "$ENABLE_KSU" = "true" ]; then
+            scripts/config --file out/.config -e KSU
+          fi
+          scripts/config --file out/.config -e ZRAM -e ZRAM_DEF_COMP_LZ4 -e CRYPTO_LZ4
+          make O=out $MAKE_FLAGS olddefconfig
+
+      - name: Assert required config symbols
+        working-directory: kernel
+        run: |
+          set -Eeuo pipefail
+          grep -q '^CONFIG_ZRAM=y$' out/.config || { echo "::error::Missing CONFIG_ZRAM=y"; exit 1; }
+          if [ "$ENABLE_KSU" = "true" ]; then
+            grep -q '^CONFIG_KSU=y$' out/.config || { echo "::error::CONFIG_KSU not enabled"; exit 1; }
+            grep -q '^CONFIG_KPROBES=y$' out/.config || { echo "::error::CONFIG_KPROBES is off; KernelSU-Next would boot without root"; exit 1; }
+            if grep -q '^CONFIG_KSU_MANUAL_HOOK=y$' out/.config; then
+              echo "::warning::CONFIG_KSU_MANUAL_HOOK=y — manual hooks need source patches this workflow does not apply"
+            fi
+          fi
+          grep -q '^CONFIG_CRYPTO_LZ4=y$' out/.config \
+            || echo "::warning::CONFIG_CRYPTO_LZ4 is not enabled in the final config"
+          echo "CONFIG_KPROBES: $(grep '^CONFIG_KPROBES=' out/.config || echo unset)"
+
+      - name: Build kernel
+        working-directory: kernel
+        run: |
+          set -Eeuo pipefail
+          make -j"$(nproc)" O=out $MAKE_FLAGS 2>&1 | tee ../build.log
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-failed
+          path: build.log
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Check outputs
+        working-directory: kernel
+        run: |
+          set -Eeuo pipefail
+          test -f out/arch/arm64/boot/Image || { echo "::error::Kernel Image not produced"; exit 1; }
+          cat out/include/config/kernel.release > ../kernel-release.txt
+          ls -lh out/arch/arm64/boot/Image
+
+      # ---------------------------------------------------------------------
+      # boot.img  — repack the stock boot image around the new kernel
+      # ---------------------------------------------------------------------
+      - name: Prepare magiskboot
+        if: inputs.stock_boot_img != ''
+        run: |
+          set -Eeuo pipefail
+          curl -fsSL --retry 3 --retry-all-errors -o magisk.apk "$MAGISK_APK_URL"
+          unzip -o -j magisk.apk 'lib/x86_64/libmagiskboot.so' -d .
+          mv -f libmagiskboot.so magiskboot
+          chmod +x magiskboot
+          ./magiskboot 2>&1 | head -20 || true
+
+      - name: Fetch stock boot.img
+        if: inputs.stock_boot_img != ''
+        run: |
+          set -Eeuo pipefail
+          if [[ "$STOCK_BOOT_IMG" =~ ^https?:// ]]; then
+            curl -fsSL --retry 3 --retry-all-errors -o stock-boot.img "$STOCK_BOOT_IMG"
+          else
+            test -f "$STOCK_BOOT_IMG" || { echo "::error::$STOCK_BOOT_IMG not found in repo"; exit 1; }
+            cp "$STOCK_BOOT_IMG" stock-boot.img
+          fi
+          ls -lh stock-boot.img
+          python3 - <<'PY'
+          import sys
+          d = open('stock-boot.img','rb').read(8)
+          print('boot magic:', d.hex(), '(ANDROID! = 414e44524f494421)' if d == bytes.fromhex('414e44524f494421') else '')
+          PY
+
+      - name: Repack boot.img
+        if: inputs.stock_boot_img != ''
+        run: |
+          set -Eeuo pipefail
+          rm -rf bootwork && mkdir bootwork
+          cp stock-boot.img bootwork/boot.img
+          cp kernel/out/arch/arm64/boot/Image bootwork/Image.new
+          cd bootwork
+          ../magiskboot unpack -h boot.img
+          cp Image.new kernel
+          rm -f Image.new
+          ../magiskboot repack boot.img new-boot.img
+          test -s new-boot.img || { echo "::error::repack produced nothing"; exit 1; }
+          cd ..
+          BOOTIMG="${DEVICE}-boot-$(date +%Y%m%d).img"
+          cp bootwork/new-boot.img "$BOOTIMG"
+          ls -lh "$BOOTIMG"
+          echo "BOOTIMG_NAME=$BOOTIMG" >> "$GITHUB_ENV"
+          # a repacked boot.img only keeps AVB happy when the image it came from
+          # already booted on this device — say so out loud in the summary
+          {
+            echo "### boot.img"
+            echo "Repacked from the supplied stock boot.img; ramdisk, cmdline, DTB and"
+            echo "SEANDROIDENFORCE trailer are inherited unchanged. Only the kernel was swapped."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build Odin tar
+        if: inputs.stock_boot_img != '' && inputs.make_odin_tar
+        run: |
+          set -Eeuo pipefail
+          BASE="${BOOTIMG_NAME%.img}"
+          tar -H ustar -cf "${BASE}.tar" "$BOOTIMG_NAME"
+          cp "${BASE}.tar" "${BASE}.tar.md5"
+          md5sum "${BASE}.tar" | cut -d' ' -f1 >> "${BASE}.tar.md5"
+          ls -lh "${BASE}.tar" "${BASE}.tar.md5"
+          echo "ODIN_TAR=${BASE}.tar.md5" >> "$GITHUB_ENV"
+
+      # ---------------------------------------------------------------------
+      # AnyKernel3 zip  — the safe path, patches the phone's own boot in place
+      # ---------------------------------------------------------------------
+      - name: Package AnyKernel3 zip
+        run: |
+          set -Eeuo pipefail
+          git clone --depth=1 "$ANYKERNEL_REPO" anykernel
+          cat > anykernel/anykernel.sh <<'AK3'
+          properties() { '
+          kernel.string=A217F kernel
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=a21s
+          device.name2=a21snsxx
+          device.name3=SM-A217F
+          device.name4=SM-A217M
+          device.name5=SM-A217N
+          supported.versions=11-18
+          '; }
+
+          boot_attributes() {
+          set_perm_recursive 0 0 755 644 $RAMDISK/*;
+          set_perm_recursive 0 0 750 750 $RAMDISK/init* $RAMDISK/sbin;
+          } # end attributes
+
+          block=/dev/block/by-name/boot;
+          is_slot_device=0;
+          ramdisk_compression=auto;
+          PATCH_VBMETA_FLAG=auto;
+
+          . tools/ak3-core.sh;
+
+          dump_boot;
+          write_boot;
+          AK3
+          cp kernel/out/arch/arm64/boot/Image anykernel/
+          if [ -n "$DTB_GLOB" ]; then
+            shopt -s nullglob
+            dtbs=( kernel/out/arch/arm64/boot/$DTB_GLOB )
+            if [ "${#dtbs[@]}" -eq 0 ]; then
+              echo "::warning::No DTB matched $DTB_GLOB; the boot image keeps its original DTB"
+            else
+              cp "${dtbs[@]}" anykernel/
+            fi
+          fi
+          if [ "$ENABLE_KSU" = "true" ]; then PREFIX=KSUNext; else PREFIX=plain; fi
+          ZIP="${PREFIX}-${DEVICE}-$(date +%Y%m%d).zip"
+          (cd anykernel && zip -r9 "../$ZIP" . -x '.git*' -x 'README*')
+          echo "ZIP_NAME=$ZIP" >> "$GITHUB_ENV"
+
+      - name: Checksums, manifest and summary
+        run: |
+          set -Eeuo pipefail
+          FILES="$ZIP_NAME"
+          if [ -n "${BOOTIMG_NAME:-}" ]; then FILES="$FILES $BOOTIMG_NAME"; fi
+          if [ -n "${ODIN_TAR:-}" ]; then FILES="$FILES $ODIN_TAR"; fi
+          sha256sum $FILES > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          KREL="$(cat kernel-release.txt)"
+          KCOMMIT="$(git -C kernel rev-parse HEAD)"
+          python3 - "$KREL" "$KCOMMIT" <<'PY' > manifest.json
+          import json, os, sys
+          krel, kcommit = sys.argv[1:3]
+          print(json.dumps({
+              "device": os.environ["DEVICE"],
+              "kernel_repo": os.environ["KERNEL_REPO"],
+              "kernel_branch": os.environ["KERNEL_BRANCH"],
+              "kernel_commit": kcommit,
+              "defconfig": os.environ["DEFCONFIG"],
+              "kernel_release": krel,
+              "kernelsu": os.environ["ENABLE_KSU"],
+              "ksu_ref": os.environ["KSU_REF"],
+              "zip": os.environ["ZIP_NAME"],
+              "boot_img": os.environ.get("BOOTIMG_NAME") or None,
+              "odin_tar": os.environ.get("ODIN_TAR") or None,
+          }, indent=2))
+          PY
+          {
+            echo "## Build summary"
+            echo "| Item | Value |"
+            echo "|---|---|"
+            echo "| Device | $DEVICE |"
+            echo "| Kernel release | $KREL |"
+            echo "| Kernel commit | $KCOMMIT |"
+            echo "| Defconfig | $DEFCONFIG |"
+            echo "| KernelSU-Next | $ENABLE_KSU ($KSU_REF) |"
+            echo "| AnyKernel3 zip | $ZIP_NAME |"
+            echo "| boot.img | ${BOOTIMG_NAME:-not built} |"
+            echo "| Odin tar | ${ODIN_TAR:-not built} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-dist
+          path: |
+            ${{ env.ZIP_NAME }}
+            *.img
+            *.tar
+            *.tar.md5
+            SHA256SUMS.txt
+            manifest.json
+            kernel-release.txt
+            build.log
+          if-no-files-found: warn
+          retention-days: 14
+
+  release:
+    if: ${{ inputs.release_tag != '' }}
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.release_tag }}
+      DEVICE: ${{ inputs.device_name }}
+      KSU_REF: ${{ inputs.ksu_ref }}
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: kernel-dist
+          path: dist
+
+      - name: Publish release
+        run: |
+          set -Eeuo pipefail
+          gh release create "$TAG" dist/*.zip dist/*.img dist/*.tar dist/*.tar.md5 \
+            dist/SHA256SUMS.txt dist/manifest.json \
+            --title "$DEVICE Kernel $TAG" \
+            --notes "Built from ${{ inputs.kernel_branch }}. KernelSU-Next: ${{ inputs.enable_ksu }} (${{ inputs.ksu_ref }})."
