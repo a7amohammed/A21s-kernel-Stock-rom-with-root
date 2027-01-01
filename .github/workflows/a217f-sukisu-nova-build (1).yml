@@ -243,6 +243,17 @@ jobs:
             echo "Patched $H"
           fi
 
+      - name: Normalize Kconfig line endings and show bad lines
+        working-directory: kernel
+        run: |
+          set -Eeuo pipefail
+          find . \( -name 'Kconfig*' -o -name '*defconfig' \) -print0 \
+            | xargs -0 -r sed -i 's/\r$//'
+          echo "--- drivers/gpu/arm/Kconfig 18-26 ---"
+          sed -n '18,26p' drivers/gpu/arm/Kconfig | cat -A || true
+          echo "--- fs/sdcardfs/Kconfig 16-20 ---"
+          sed -n '16,20p' fs/sdcardfs/Kconfig | cat -A || true
+
       - name: Configure kernel
         working-directory: kernel
         run: |
