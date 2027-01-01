@@ -1,3 +1,20 @@
+# ============================================================================
+#  A21s (SM-A217F, Exynos 850, kernel 4.19) — BakaSU + Telegram
+#  Outputs: AnyKernel3 zip, optional boot.img, optional Odin .tar.md5
+#
+#  REQUIRED GitHub repo secrets (Settings > Secrets and variables > Actions):
+#    TG_BOT_TOKEN   token from @BotFather
+#    TG_CHAT_ID     your numeric Telegram chat ID. Open your bot and press
+#                   /start first, or the bot cannot message you.
+#                   Get the ID from @userinfobot.
+#
+#  Root: BakaSU. Non-GKI 4.19 needs manual hooks. The "Apply BakaSU manual
+#  hooks" step patches fs/exec.c, fs/open.c, fs/stat.c and kernel/reboot.c
+#  for kernel 4.19 using exact-text anchors. If an anchor is not found the
+#  step fails and prints which one.
+#  SUSFS is not supported on non-GKI kernels. Do not enable it.
+#  OTA note: on non-GKI devices, flash the kernel again with TWRP to keep root.
+# ============================================================================
 name: Build A21s BakaSU Kernel
 
 on:
@@ -232,19 +249,155 @@ jobs:
 
       - name: Normalize Kconfig and replace PLATFORM_VERSION
         working-directory: kernel
+        env:
+          PLATFORM_VERSION: ${{ inputs.platform_version }}
         run: |
           set -Eeuo pipefail
           # 1. Windows line endings
           find . \( -name 'Kconfig*' -o -name '*defconfig' \) -print0 \
             | xargs -0 -r sed -i 's/\r$//'
-          # 2. Kconfig cannot parse $(PLATFORM_VERSION); the Android build
-          #    normally fills it in. Replace it with the chosen version.
+          # 2. Kconfig cannot parse $(PLATFORM_VERSION); replace it with the chosen version.
           grep -rl --include='Kconfig*' 'PLATFORM_VERSION' . \
             | xargs -r sed -i "s/\$(PLATFORM_VERSION)/${PLATFORM_VERSION}/g"
           echo "--- remaining PLATFORM_VERSION in Kconfig (should be none) ---"
           grep -rn --include='Kconfig*' 'PLATFORM_VERSION' . || echo "none"
-          echo "--- drivers/gpu/arm/Kconfig 20-25 ---"
-          sed -n '20,25p' drivers/gpu/arm/Kconfig
+
+      - name: Apply BakaSU manual hooks (kernel 4.19)
+        if: inputs.enable_ksu
+        working-directory: kernel
+        run: |
+          set -Eeuo pipefail
+          python3 - <<'PY'
+          import pathlib, sys
+
+          def fail(msg):
+              print("::error::" + msg)
+              sys.exit(1)
+
+          def edit(path, desc, old, new, min_count=1, max_count=1):
+              p = pathlib.Path(path)
+              if not p.exists():
+                  fail(f"{path} not found")
+              s = p.read_text()
+              n = s.count(old)
+              if n < min_count or n > max_count:
+                  fail(f"{path}: anchor for {desc} found {n} times (expected {min_count}-{max_count})")
+              p.write_text(s.replace(old, new))
+              print(f"OK   {path}: {desc} ({n})")
+
+          def insert_in_function(path, desc, func_sig, anchor, hook):
+              p = pathlib.Path(path)
+              if not p.exists():
+                  fail(f"{path} not found")
+              s = p.read_text()
+              i = s.find(func_sig)
+              if i < 0:
+                  fail(f"{path}: function '{func_sig}' not found for {desc}")
+              j = s.find(anchor, i)
+              if j < 0:
+                  fail(f"{path}: anchor for {desc} not found inside {func_sig}")
+              p.write_text(s[:j] + hook + s[j:])
+              print(f"OK   {path}: {desc}")
+
+          # ---- fs/exec.c : execve hook (4.18 - 5.8 layout, __do_execve_file) ----
+          EXEC_DECL = (
+              "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+              "extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv, void *envp, int *flags);\n"
+              "extern int ksu_handle_post_execveat(int *fd, struct filename **filename_ptr, void *argv, void *envp, int *flags, int *retval);\n"
+              "#endif\n\n")
+          EXEC_PRE = (
+              "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+              "\tif (filename)\n"
+              "\t\tksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);\n"
+              "#endif\n\n")
+          EXEC_POST = (
+              "out_ret:\n"
+              "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+              "\tif (filename)\n"
+              "\t\tksu_handle_post_execveat(&fd, &filename, &argv, &envp, &flags, &retval);\n"
+              "#endif\n")
+          edit("fs/exec.c", "execve declarations", "static int __do_execve_file(",
+               EXEC_DECL + "static int __do_execve_file(")
+          edit("fs/exec.c", "execve pre-hook",
+               "\tif (IS_ERR(filename))\n\t\treturn PTR_ERR(filename);\n\n\t/*\n\t * We move the actual failure",
+               "\tif (IS_ERR(filename))\n\t\treturn PTR_ERR(filename);\n\n" + EXEC_PRE + "\t/*\n\t * We move the actual failure")
+          edit("fs/exec.c", "execve post-hook", "out_ret:\n", EXEC_POST)
+
+          # ---- fs/open.c : faccessat hook ----
+          FA_DECL = ("#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+                     "extern int ksu_handle_faccessat(int *dfd, const char __user **filename_user, int *mode, int *flags);\n"
+                     "#endif\n\n")
+          FA_CALL = ("#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+                     "\tksu_handle_faccessat(&dfd, &filename, &mode, NULL);\n"
+                     "#endif\n")
+          open_src = pathlib.Path("fs/open.c").read_text()
+          if "long do_faccessat(" in open_src:
+              # 4.19+ layout: hook at the top of the SYSCALL wrapper
+              edit("fs/open.c", "faccessat declarations", "SYSCALL_DEFINE3(faccessat, int, dfd",
+                   FA_DECL + "SYSCALL_DEFINE3(faccessat, int, dfd")
+              edit("fs/open.c", "faccessat hook",
+                   "SYSCALL_DEFINE3(faccessat, int, dfd, const char __user *, filename, int, mode)\n{\n",
+                   "SYSCALL_DEFINE3(faccessat, int, dfd, const char __user *, filename, int, mode)\n{\n" + FA_CALL)
+          else:
+              # 4.19- layout: hook before the mode check inside the SYSCALL
+              edit("fs/open.c", "faccessat declarations", "SYSCALL_DEFINE3(faccessat, int, dfd",
+                   FA_DECL + "SYSCALL_DEFINE3(faccessat, int, dfd")
+              insert_in_function("fs/open.c", "faccessat hook", "SYSCALL_DEFINE3(faccessat, int, dfd",
+                                 "\tif (mode & ~S_IRWXO)", FA_CALL + "\n")
+
+          # ---- fs/stat.c : stat hooks ----
+          STAT_DECL = ("#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+                       "extern int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags);\n"
+                       "extern void ksu_handle_newfstat_ret(unsigned int *fd, struct stat __user **statbuf_ptr);\n"
+                       "#endif\n\n")
+          STAT_CALL = ("#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+                       "\tksu_handle_stat(&dfd, &filename, &flag);\n"
+                       "#endif\n\n")
+          NEWFSTAT_RET = ("#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+                          "\tksu_handle_newfstat_ret(&fd, &statbuf);\n"
+                          "#endif\n\n")
+          edit("fs/stat.c", "stat declarations", "SYSCALL_DEFINE4(newfstatat, int, dfd",
+               STAT_DECL + "SYSCALL_DEFINE4(newfstatat, int, dfd")
+          edit("fs/stat.c", "stat pre-hook", "\terror = vfs_fstatat(dfd, filename, &stat, flag);\n",
+               STAT_CALL + "\terror = vfs_fstatat(dfd, filename, &stat, flag);\n",
+               min_count=1, max_count=2)
+          # newfstat return hook: insert before the final 'return error;' of newfstat
+          stat_path = pathlib.Path("fs/stat.c")
+          s = stat_path.read_text()
+          i = s.find("SYSCALL_DEFINE2(newfstat, ")
+          if i < 0:
+              fail("fs/stat.c: newfstat not found")
+          j = s.find("\treturn error;\n}", i)
+          if j < 0:
+              fail("fs/stat.c: newfstat return not found")
+          stat_path.write_text(s[:j] + NEWFSTAT_RET + s[j:])
+          print("OK   fs/stat.c: newfstat return hook")
+
+          # ---- kernel/reboot.c : sys_reboot hook ----
+          REBOOT_DECL = ("#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+                         "extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg);\n"
+                         "#endif\n\n")
+          REBOOT_CALL = ("#ifdef CONFIG_KSU_MANUAL_HOOK\n"
+                         "\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);\n"
+                         "#endif\n")
+          edit("kernel/reboot.c", "reboot declarations", "SYSCALL_DEFINE4(reboot,",
+               REBOOT_DECL + "SYSCALL_DEFINE4(reboot,")
+          edit("kernel/reboot.c", "reboot hook",
+               "\t/* We only trust the superuser with rebooting the system. */\n",
+               REBOOT_CALL + "\t/* We only trust the superuser with rebooting the system. */\n")
+
+          print("All manual hook anchors applied.")
+          PY
+
+      - name: Check hook edits in source
+        working-directory: kernel
+        if: inputs.enable_ksu
+        run: |
+          set -Eeuo pipefail
+          grep -n 'ksu_handle_execveat' fs/exec.c
+          grep -n 'ksu_handle_faccessat' fs/open.c
+          grep -n 'ksu_handle_stat' fs/stat.c
+          grep -n 'ksu_handle_sys_reboot' kernel/reboot.c
 
       - name: Configure kernel
         working-directory: kernel
@@ -256,7 +409,12 @@ jobs:
             scripts/config --file out/.config --set-str EXTRA_FIRMWARE ""
           fi
           if [ "$ENABLE_KSU" = "true" ]; then
-            scripts/config --file out/.config -e KSU -e KSU_MANUAL_HOOK
+            scripts/config --file out/.config \
+              -e KSU -e KSU_MANUAL_HOOK \
+              -e KSU_MANUAL_HOOK_AUTO_INPUT_HOOK \
+              -e KSU_MANUAL_HOOK_AUTO_SETUID_HOOK \
+              -e KSU_MANUAL_HOOK_AUTO_INITRC_HOOK \
+              -e KALLSYMS -e KALLSYMS_ALL
           fi
           scripts/config --file out/.config -e ZRAM -e ZRAM_DEF_COMP_LZ4 -e CRYPTO_LZ4
           make O=out $MAKE_FLAGS olddefconfig
