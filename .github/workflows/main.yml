@@ -1,8 +1,8 @@
 name: A21s Stock ROM KernelSU-Next AUTO
 
 # Stock Samsung ROM (A217F / exynos850) + KernelSU-Next.
-# No inputs to fill: the source, defconfig and toolchain are pinned below.
-# Output: dist/Image + a flashable AnyKernel3 zip (+ boot.img if prebuilt/boot.img exists).
+# No inputs to fill: source, defconfig and toolchain are pinned below.
+# Output: dist/Image + flashable AnyKernel3 zip (+ boot.img if repo/prebuilt/boot.img exists).
 #
 # A successful build does NOT prove the Image boots. Keep a stock boot.img.
 
@@ -31,10 +31,14 @@ env:
   KERNEL_BRANCH: main
   DEFCONFIG: exynos850-a21snsxx_defconfig
   DEVICE: A217F
-  # clang-r353983c is what this 4.19 Samsung tree is built with
+  # this tree's Makefile hardcodes $(srctree)/toolchain/.../clang-r353983c/bin/clang,
+  # so the toolchain is unpacked exactly there
   CLANG_URL: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/android-10.0.0_r3/clang-r353983c.tar.gz
+  MAKE_FLAGS: ARCH=arm64 LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- KCFLAGS=-Wno-error
   ANYKERNEL_REPO: https://github.com/osm0sis/AnyKernel3.git
   MAGISK_APK_URL: https://github.com/topjohnwu/Magisk/releases/download/v31.1/Magisk-v31.1.apk
+  PLATFORM_VERSION: "12"
+  ANDROID_MAJOR_VERSION: "s"
 
 jobs:
   build:
@@ -60,7 +64,7 @@ jobs:
             unzip zip lz4 kmod
           df -h /
 
-      - name: Check all links
+      - name: Check links
         run: |
           set -Eeuo pipefail
           BAD=0
@@ -71,13 +75,6 @@ jobs:
           ! grep -q '^FAIL' dist/logs/links.log
           curl -fsSLI --retry 3 -o /dev/null "$CLANG_URL" || { echo "::error::toolchain URL unreachable"; exit 1; }
 
-      - name: Fetch toolchain
-        run: |
-          set -Eeuo pipefail
-          mkdir -p clang
-          curl -fLsS --retry 3 "$CLANG_URL" | tar -xz -C clang
-          clang/bin/clang --version | tee dist/logs/clang.log
-
       - name: Clone kernel source
         run: |
           set -Eeuo pipefail
@@ -85,6 +82,20 @@ jobs:
           test -f "kernel/arch/arm64/configs/$DEFCONFIG" \
             || { echo "::error::defconfig $DEFCONFIG not found"; exit 1; }
           echo "kernel=$(git -C kernel rev-parse HEAD)" | tee -a dist/logs/provenance.log
+
+      - name: Fetch toolchain into the path the Makefile expects
+        run: |
+          set -Eeuo pipefail
+          DEST="kernel/toolchain/clang/host/linux-x86/clang-r353983c"
+          mkdir -p "$DEST"
+          curl -fLsS --retry 3 "$CLANG_URL" | tar -xz -C "$DEST"
+          if [ ! -x "$DEST/bin/clang" ]; then
+            nested="$(find "$DEST" -mindepth 2 -maxdepth 2 -type f -path '*/bin/clang' | head -1)"
+            test -n "$nested" || { echo "::error::bin/clang not found in archive"; exit 1; }
+            cp -a "$(dirname "$(dirname "$nested")")"/. "$DEST"/
+          fi
+          "$DEST/bin/clang" --version | tee dist/logs/clang.log
+          echo "$GITHUB_WORKSPACE/$DEST/bin" >> "$GITHUB_PATH"
 
       - name: Strip external firmware rules
         run: |
@@ -103,11 +114,11 @@ jobs:
           git clone -q https://github.com/KernelSU-Next/KernelSU-Next.git KernelSU-Next
           git -C KernelSU-Next checkout -q "$KSU_REF"
           echo "ksu=$(git -C KernelSU-Next rev-parse HEAD)" | tee -a ../dist/logs/provenance.log
+          grep -q 'config KSU_MANUAL_HOOK' KernelSU-Next/kernel/Kconfig \
+            || { echo "::error::this KSU ref has no KSU_MANUAL_HOOK — use v3.2.0-legacy or the legacy branch"; exit 1; }
           ln -s ../KernelSU-Next/kernel drivers/kernelsu
           printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
           sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
-          grep -q 'config KSU_MANUAL_HOOK' KernelSU-Next/kernel/Kconfig \
-            || { echo "::error::this KSU ref has no KSU_MANUAL_HOOK — use v3.2.0-legacy or the legacy branch"; exit 1; }
 
       - name: Patch KernelSU-Next compat for 4.19
         run: |
@@ -196,24 +207,19 @@ jobs:
           PY
           python3 hooks.py | tee dist/logs/hooks.log
           for f in execveat faccessat stat sys_read sys_reboot; do
-            grep -rqE "(int|void)[^;]*ksu_handle_$f\\(" kernel/KernelSU-Next/kernel \
+            grep -rqE "(int|void)[^;]*ksu_handle_$f\(" kernel/KernelSU-Next/kernel \
               || { echo "::error::ksu_handle_$f not defined in this KSU ref"; exit 1; }
           done
-          echo "all five hook symbols present in $(git -C KernelSU-Next rev-parse --short HEAD)"
-          git -C kernel diff -- fs kernel/reboot.c > dist/logs/hooks.patch || true
+          echo "all five hook symbols present in $(git -C kernel/KernelSU-Next rev-parse --short HEAD)"
 
       - name: Configure
         env:
           HOOK_MODE: ${{ inputs.hook_mode }}
+        working-directory: kernel
         run: |
           set -Eeuo pipefail
-          export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
-          MK=(make -C kernel O="$GITHUB_WORKSPACE/out" ARCH=arm64 LLVM=1 LLVM_IAS=1
-              CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu-
-              KCFLAGS=-Wno-error)
-          mkdir -p out
-          "${MK[@]}" "$DEFCONFIG" 2>&1 | tee dist/logs/defconfig.log
-          CFG=(kernel/scripts/config --file out/.config)
+          make O=out $MAKE_FLAGS "$DEFCONFIG" 2>&1 | tee ../dist/logs/defconfig.log
+          CFG=(scripts/config --file out/.config)
           "${CFG[@]}" -e SECURITY_SELINUX_DEVELOP
           if [ "$HOOK_MODE" = manual ]; then
             "${CFG[@]}" -e KSU -e KSU_MANUAL_HOOK -d KSU_KPROBES_HOOK
@@ -222,23 +228,21 @@ jobs:
             "${CFG[@]}" -e KSU -d KSU_MANUAL_HOOK -e KSU_KPROBES_HOOK
             WANT="KSU KSU_KPROBES_HOOK KPROBES"
           fi
-          { "${MK[@]}" olddefconfig; } 2>&1 | tee dist/logs/config.log
-          cp out/.config dist/config
+          make O=out $MAKE_FLAGS olddefconfig 2>&1 | tee ../dist/logs/config.log
+          cp out/.config ../dist/config
           for o in $WANT SECURITY_SELINUX_DEVELOP EXT4_FS; do
-            grep -qx "CONFIG_$o=y" out/.config || { echo "::error::CONFIG_$o is not set"; exit 1; }
+            grep -qx "CONFIG_$o=y" out/.config || { echo "::error::CONFIG_$o is not set"; grep -E "^CONFIG_$o" out/.config || true; exit 1; }
           done
-          echo "release=$("${MK[@]}" -s --no-print-directory kernelrelease)" | tee -a dist/logs/provenance.log
+          echo "release=$(make O=out $MAKE_FLAGS -s --no-print-directory kernelrelease)" | tee -a ../dist/logs/provenance.log
 
       - name: Build Image
+        working-directory: kernel
         run: |
           set -Eeuo pipefail
-          export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
-          make -C kernel -j"$(nproc)" O="$GITHUB_WORKSPACE/out" ARCH=arm64 LLVM=1 LLVM_IAS=1 \
-            CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- \
-            KCFLAGS=-Wno-error Image 2>&1 | tee dist/logs/build.log
+          make -j"$(nproc)" O=out $MAKE_FLAGS Image 2>&1 | tee ../dist/logs/build.log
           grep -q ' ksu_' out/System.map || { echo "::error::KernelSU not linked"; exit 1; }
-          cp out/arch/arm64/boot/Image dist/Image
-          sha256sum dist/Image | tee dist/logs/sha256.log
+          cp out/arch/arm64/boot/Image ../dist/Image
+          sha256sum ../dist/Image | tee ../dist/logs/sha256.log
 
       - name: Package AnyKernel3 zip
         run: |
@@ -280,11 +284,11 @@ jobs:
           (cd anykernel && zip -q -r9 "../dist/$ZIP" . -x '.git*' -x 'README*')
           echo "zip=$ZIP" | tee -a dist/logs/provenance.log
 
-      - name: Repack boot.img (only if prebuilt/boot.img is in the repo)
+      - name: Repack boot.img (only if repo/prebuilt/boot.img exists)
         run: |
           set -Eeuo pipefail
           if [ ! -f repo/prebuilt/boot.img ]; then
-            echo "::notice::no repo/prebuilt/boot.img — skipping boot.img, the zip is the flash path"
+            echo "::notice::no repo/prebuilt/boot.img — skipping, the zip is the flash path"
             exit 0
           fi
           curl -fsSL --retry 3 -o magisk.apk "$MAGISK_APK_URL"
@@ -315,6 +319,5 @@ jobs:
         if: always()
         with:
           name: a21s-stock-ksun-${{ github.run_id }}
-          path: |
-            dist/
+          path: dist/
           if-no-files-found: warn
